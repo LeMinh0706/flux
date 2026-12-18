@@ -1,0 +1,15 @@
+services:
+  flux:
+    build: .
+    gpus: all
+    ports:
+      - "7890:7890"
+    user: "${FLUX_UID:-1000}:${FLUX_GID:-1000}"
+    environment:
+      FLUX_MODE: ${FLUX_MODE:-fp8}
+      FLUX_ALLOWED_ORIGINS: ${FLUX_ALLOWED_ORIGINS:-}
+    volumes:
+      - ./.cache/huggingface:/data/huggingface
+      - ./outputs:/data/outputs
+    restart: unless-stopped
+    stop_grace_period: 45s

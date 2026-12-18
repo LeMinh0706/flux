@@ -1,0 +1,146 @@
+"""FLUX Studio HTTP server."""
+import json
+import logging
+import os
+import re
+import signal
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from app.gallery import IMAGE_NAME, list_page
+from app.inference import BusyError, Generator, OUTPUT, StorageError
+
+ROOT = Path(__file__).resolve().parent.parent
+engine = Generator()
+
+
+def showcase_page(query):
+    return list_page(OUTPUT, query)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        # Omit query strings and client addresses from request logs.
+        if urlsplit(self.path).path != "/api/status":
+            logging.info("%s %s", self.command, urlsplit(self.path).path)
+
+    def allowed_origins(self):
+        origins = {"http://127.0.0.1:7890", "http://localhost:7890", "https://flux.hiroday.uk"}
+        host = self.headers.get("Host", "")
+        if re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host):
+            origins.add(f"http://{host}")
+        configured = os.environ.get("FLUX_ALLOWED_ORIGINS")
+        if configured is None:
+            try:
+                lines = (ROOT / ".env").read_text(encoding="utf-8").splitlines()
+                configured = next((line.partition("=")[2].strip().strip("\"'") for line in lines
+                                   if line.partition("=")[0].strip() == "FLUX_ALLOWED_ORIGINS"), "")
+            except FileNotFoundError:
+                configured = ""
+        origins.update(value.strip() for value in configured.split(",") if value.strip())
+        return origins
+
+    def do_OPTIONS(self):
+        origin = self.headers.get("Origin")
+        method = self.headers.get("Access-Control-Request-Method", "")
+        requested_headers = {h.strip().lower() for h in self.headers.get("Access-Control-Request-Headers", "").split(",") if h.strip()}
+        path = urlsplit(self.path).path
+        allowed_methods = {"/api/generate": {"POST"}, "/api/status": {"GET"}, "/api/showcase": {"GET"}}
+        if origin not in self.allowed_origins() or method not in allowed_methods.get(path, set()) or requested_headers - {"content-type"}:
+            return self.respond(403, {"error": "Preflight not allowed."})
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", method)
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def respond(self, status, body, content_type="application/json; charset=utf-8"):
+        if isinstance(body, dict):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        origin = self.headers.get("Origin")
+        if origin and origin in self.allowed_origins():
+            self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Vary", "Origin")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parts = urlsplit(self.path)
+        self.path = parts.path
+        if self.path == "/api/status":
+            return self.respond(200, {"state": engine.state})
+        if self.path == "/api/showcase":
+            try:
+                return self.respond(200, showcase_page(parse_qs(parts.query)))
+            except ValueError as exc:
+                return self.respond(400, {"error": str(exc)})
+        files = {"/": (ROOT / "static/index.html", "text/html; charset=utf-8"),
+                 "/showcase": (ROOT / "static/showcase.html", "text/html; charset=utf-8"),
+                 "/showcase.js": (ROOT / "static/showcase.js", "text/javascript; charset=utf-8"),
+                 "/showcase.css": (ROOT / "static/showcase.css", "text/css; charset=utf-8"),
+                 "/app.js": (ROOT / "static/app.js", "text/javascript; charset=utf-8"),
+                 "/style.css": (ROOT / "static/style.css", "text/css; charset=utf-8"),
+                 "/studio.css": (ROOT / "static/studio.css", "text/css; charset=utf-8")}
+        if self.path in files:
+            path, kind = files[self.path]
+        elif self.path.startswith("/images/") and IMAGE_NAME.fullmatch(self.path[len("/images/"):]):
+            path, kind = OUTPUT / self.path.rsplit("/", 1)[-1], "image/png"
+        else:
+            return self.respond(404, {"error": "Not found."})
+        try:
+            self.respond(200, path.read_bytes(), kind)
+        except FileNotFoundError:
+            self.respond(404, {"error": "Not found."})
+
+    def do_POST(self):
+        if self.path != "/api/generate":
+            return self.respond(404, {"error": "Not found."})
+        origin = self.headers.get("Origin")
+        if origin and origin not in self.allowed_origins():
+            return self.respond(403, {"error": "Origin not allowed."})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 1 or length > 16_000_000:
+                raise ValueError("Invalid or oversized request.")
+            data = json.loads(self.rfile.read(length))
+            if not isinstance(data, dict) or set(data) - {"prompt", "width", "height", "seed", "images"}:
+                raise ValueError("Invalid request.")
+            result = engine.generate(**data)
+            self.respond(200, result)
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.respond(400, {"error": str(exc)})
+        except BusyError as exc:
+            self.respond(409, {"error": str(exc)})
+        except StorageError as exc:
+            logging.error("%s", exc)
+            self.respond(503, {"error": str(exc)})
+        except RuntimeError as exc:
+            logging.exception("Inference failed")
+            return self.respond(503, {"error": str(exc)})
+        except Exception:
+            logging.exception("Inference failed")
+            self.respond(503, {"error": "Image generation failed. Check the GPU, driver, memory, and server logs."})
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    server = ThreadingHTTPServer(("0.0.0.0", 7890), Handler)
+    def stop_server(signum, frame):
+        # shutdown() must run outside the serve_forever thread.
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop_server)
+    print("Open http://127.0.0.1:7890", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
